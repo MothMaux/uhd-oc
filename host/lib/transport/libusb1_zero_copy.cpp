@@ -12,6 +12,7 @@
 #include <uhd/transport/buffer_pool.hpp>
 #include <uhd/transport/usb_zero_copy.hpp>
 #include <uhd/utils/log.hpp>
+#include <algorithm>
 #include <condition_variable>
 #include <boost/circular_buffer.hpp>
 #include <boost/format.hpp>
@@ -135,7 +136,12 @@ public:
 
     void release(void) override
     {
-        _release_cb(this);
+        // Reached from ~intrusive_ptr() (noexcept): never throw.
+        try {
+            _release_cb(this);
+        } catch (const std::exception& e) {
+            UHD_LOGGER_ERROR("USB") << "usb " << _name << " release failed: " << e.what();
+        }
     }
 
     UHD_INLINE void submit(void)
@@ -151,6 +157,7 @@ public:
             throw uhd::usb_error(ret,
                 str(boost::format("usb %s submit failed: %s") % _name
                     % libusb_error_name(ret)));
+        submitted = true;
     }
 
     template <typename buffer_type>
@@ -171,6 +178,8 @@ public:
 
     // This is public because it is accessed from the libusb_zero_copy_single constructor
     lut_result_t result;
+
+    bool submitted = false;
 
     /*!
      * Wait for a managed buffer to become complete.
@@ -292,14 +301,24 @@ public:
             libusb_cancel_transfer(lut);
         }
 
-        // process all transfers until timeout occurs
-        for (libusb_zero_copy_mb* mb : _enqueued) {
-            mb->wait_for_completion(0.01);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        auto lut_it = _all_luts.begin();
+        for (auto& mb : _mb_pool) {
+            if (mb->submitted) {
+                const auto left = std::chrono::duration<double>(
+                    deadline - std::chrono::steady_clock::now()).count();
+                if (left <= 0.0 or not mb->wait_for_completion(left)) {
+                    UHD_LOGGER_ERROR("USB")
+                        << "usb transfer still pending at teardown; leaking it";
+                    _leaked.push_back(*lut_it);
+                }
+            }
+            ++lut_it;
         }
 
-        // free all transfers
         for (libusb_transfer* lut : _all_luts) {
-            libusb_free_transfer(lut);
+            if (std::find(_leaked.begin(), _leaked.end(), lut) == _leaked.end())
+                libusb_free_transfer(lut);
         }
     }
 
@@ -330,6 +349,8 @@ public:
         if (buff)
             _enqueued.pop_front();
         this->submit_what_we_can();
+        if (_status == STATUS_ERROR)
+            return typename buffer_type::sptr();
         return buff;
     }
 
@@ -376,15 +397,22 @@ private:
                 _released.front()->submit();
                 _enqueued.push_back(_released.front());
                 _released.pop_front();
-            } catch (uhd::usb_error& e) {
+            } catch (const uhd::usb_error& e) {
+                // Called from release() (noexcept): latch, do not rethrow.
                 _status = STATUS_ERROR;
-                throw e;
+                _released.pop_front();
+                if (int(e.code()) == LIBUSB_ERROR_NO_DEVICE)
+                    _handle->invalidate();
+                UHD_LOGGER_ERROR("USB") << e.what();
+                return;
             }
         }
     }
 
     //! a list of all transfer structs we allocated
     std::list<libusb_transfer*> _all_luts;
+
+    std::vector<libusb_transfer*> _leaked;
 };
 
 /***********************************************************************

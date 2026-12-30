@@ -288,6 +288,12 @@ static device::sptr b200_make(const device_addr_t& device_addr)
         dev_handle->clear_endpoints(
             B200_USB_DATA_RECV_ENDPOINT, B200_USB_DATA_SEND_ENDPOINT);
         dev_handle->reset_device();
+    } catch (const uhd::io_error&) {
+        if (handle) {
+            libusb::device_handle::clear_cached_handle(
+                std::static_pointer_cast<libusb::special_handle>(handle)->get_device());
+            handle.reset();
+        }
     }
 
     return device::sptr(new b200_impl(device_addr, handle));

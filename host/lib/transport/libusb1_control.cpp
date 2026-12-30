@@ -39,7 +39,7 @@ public:
         uint32_t libusb_timeout = 0) override
     {
         std::lock_guard<std::mutex> lock(_mutex);
-        return libusb_control_transfer(_handle->get(),
+        const int ret = libusb_control_transfer(_handle->get(),
             request_type,
             request,
             value,
@@ -47,6 +47,9 @@ public:
             buff,
             length,
             libusb_timeout);
+        if (ret == LIBUSB_ERROR_NO_DEVICE)
+            _handle->invalidate();
+        return ret;
     }
 
 private:

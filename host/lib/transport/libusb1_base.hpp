@@ -140,6 +140,10 @@ public:
     //! get a cached handle or make a new one given the device
     static sptr get_cached_handle(device::sptr);
 
+    static void clear_cached_handle(device::sptr dev);
+
+    virtual void invalidate(void) = 0;
+
     //! get the underlying device handle
     virtual libusb_device_handle* get(void) const = 0;
 
