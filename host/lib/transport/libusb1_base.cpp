@@ -21,6 +21,20 @@
 using namespace uhd;
 using namespace uhd::transport;
 
+namespace {
+std::mutex& handle_cache_mutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+uhd::dict<libusb_device*, std::weak_ptr<libusb::device_handle>>& handle_cache()
+{
+    static uhd::dict<libusb_device*, std::weak_ptr<libusb::device_handle>> handles;
+    return handles;
+}
+} // namespace
+
 /***********************************************************************
  * libusb session
  **********************************************************************/
@@ -75,7 +89,10 @@ private:
             case LIBUSB_ERROR_TIMEOUT:
                 break;
             case LIBUSB_ERROR_NO_DEVICE:
-                throw uhd::io_error(libusb_strerror(LIBUSB_ERROR_NO_DEVICE));
+                // Do not throw: the process-wide event thread would exit.
+                UHD_LOGGER_ERROR("USB")
+                    << "libusb event handler: " << libusb_strerror(LIBUSB_ERROR_NO_DEVICE);
+                break;
             default:
                 UHD_LOGGER_ERROR("USB")
                     << UHD_FUNCTION << ": " << libusb_strerror((libusb_error)ret);
@@ -309,6 +326,17 @@ public:
         return _handle;
     }
 
+    void invalidate(void) override
+    {
+        std::lock_guard<std::mutex> lock(handle_cache_mutex());
+        auto& handles = handle_cache();
+        if (handles.has_key(_dev->get())) {
+            libusb::device_handle::sptr cached = handles[_dev->get()].lock();
+            if (cached.get() == static_cast<libusb::device_handle*>(this))
+                handles[_dev->get()].reset();
+        }
+    }
+
     void claim_interface(int interface) override
     {
         UHD_ASSERT_THROW(libusb_claim_interface(this->get(), interface) == 0);
@@ -342,6 +370,8 @@ private:
 
 libusb_device_handle_impl::~libusb_device_handle_impl(void)
 {
+    this->invalidate();
+
     // release all claimed interfaces
     for (size_t i = 0; i < _claimed.size(); i++) {
         libusb_release_interface(this->get(), _claimed[i]);
@@ -351,11 +381,10 @@ libusb_device_handle_impl::~libusb_device_handle_impl(void)
 
 libusb::device_handle::sptr libusb::device_handle::get_cached_handle(device::sptr dev)
 {
-    static uhd::dict<libusb_device*, std::weak_ptr<device_handle>> handles;
+    uhd::dict<libusb_device*, std::weak_ptr<device_handle>>& handles = handle_cache();
 
     // lock for atomic access to static table above
-    static std::mutex mutex;
-    std::lock_guard<std::mutex> lock(mutex);
+    std::lock_guard<std::mutex> lock(handle_cache_mutex());
 
     // not expired -> get existing handle
     if (handles.has_key(dev->get())) {
@@ -378,6 +407,12 @@ libusb::device_handle::sptr libusb::device_handle::get_cached_handle(device::spt
 #endif
         throw;
     }
+}
+
+void libusb::device_handle::clear_cached_handle(device::sptr dev)
+{
+    std::lock_guard<std::mutex> lock(handle_cache_mutex());
+    handle_cache()[dev->get()].reset();
 }
 
 /***********************************************************************
